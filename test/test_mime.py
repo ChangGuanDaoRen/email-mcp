@@ -10,7 +10,7 @@ from unittest import mock
 from helpers import FakeIMAP, make_raw_mail, write_vault
 
 import server
-from email_mcp import mime_parser
+from email_mcp import mime_parser, protocol
 from email_mcp.config import load_config
 
 
@@ -195,3 +195,127 @@ class MimeLimitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class AttachmentResponseBudgetTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="email-mcp-att-budget-")
+        self.addCleanup(self.tmp.cleanup)
+        self.vault_path = write_vault(
+            self.tmp.name,
+            {
+                "qq": {
+                    "address": "user@example.com",
+                    "username": "user@example.com",
+                    "password": "mime-fake-password-123",
+                    "imap": {"host": "imap.example.com", "port": 993, "tls": True},
+                    "smtp": {"host": "smtp.example.com", "port": 465, "tls": True},
+                }
+            },
+        )
+        self.env = mock.patch.dict(os.environ, {"EMAIL_VAULT_PATH": self.vault_path}, clear=False)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        raw = make_raw_mail(attachments=[{"data": b"Z" * 600, "filename": "budget.bin"}])
+        self.fake = FakeIMAP(raw=raw)
+        self.patch_conn = mock.patch.object(server, "connect_imap", return_value=self.fake)
+        self.patch_conn.start()
+        self.addCleanup(self.patch_conn.stop)
+
+    @staticmethod
+    def legacy_request(msg_id=1):
+        return {
+            "jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
+            "params": {"name": "email_get_attachment", "arguments": {"account": "qq", "uid": 101, "index": 0}},
+        }
+
+    @staticmethod
+    def modern_request(msg_id=1):
+        return {
+            "jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
+            "params": {
+                "name": "email_get_attachment", "arguments": {"account": "qq", "uid": 101, "index": 0},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0.0"},
+                },
+            },
+        }
+
+    def test_attachment_success_no_duplicate_structured_content_and_exact_final_budget(self):
+        for builder in (self.legacy_request, self.modern_request):
+            with self.subTest(is_modern=builder is self.modern_request):
+                high = server.handle_request(builder())
+                self.assertFalse(high["result"].get("isError"))
+                self.assertNotIn("structuredContent", high["result"])
+                content_text = high["result"]["content"][0]["text"]
+                payload = json.loads(content_text)
+                b64 = payload["content_base64"]
+                self.assertIn("content_base64", payload)
+                serialized = json.dumps(high, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self.assertEqual(serialized.count(b64.encode("ascii")), 1, "base64 不得在响应中重复")
+                exact = len(serialized) + 1
+                with mock.patch.dict(os.environ, {"EMAIL_MAX_MCP_RESPONSE_BYTES": str(exact)}):
+                    near = server.handle_request(builder())
+                    self.assertFalse(near["result"].get("isError"), near)
+                    near_bytes = json.dumps(near, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    self.assertLessEqual(len(near_bytes) + 1, exact)
+                with mock.patch.dict(os.environ, {"EMAIL_MAX_MCP_RESPONSE_BYTES": str(exact - 1)}):
+                    over = server.handle_request(builder())
+                    self.assertTrue(over["result"].get("isError"))
+                    self.assertIn("EMAIL_ATTACHMENT_TOO_LARGE", over["result"]["content"][0]["text"])
+                    self.assertNotIn("structuredContent", over["result"])
+                    over_bytes = json.dumps(over, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    self.assertLessEqual(len(over_bytes) + 1, exact - 1)
+
+    def test_attachment_internal_return_bytes_boundary(self):
+        high = server.handle_request(self.legacy_request())
+        value = json.loads(high["result"]["content"][0]["text"])
+        compact = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        exact = len(compact)
+        with mock.patch.dict(os.environ, {"EMAIL_MAX_ATTACHMENT_RETURN_BYTES": str(exact)}):
+            ok = server.handle_request(self.legacy_request())
+            self.assertFalse(ok["result"].get("isError"), ok)
+            self.assertNotIn("structuredContent", ok["result"])
+        with mock.patch.dict(os.environ, {"EMAIL_MAX_ATTACHMENT_RETURN_BYTES": str(exact - 1)}):
+            bad = server.handle_request(self.legacy_request())
+            self.assertTrue(bad["result"].get("isError"))
+            self.assertIn("EMAIL_ATTACHMENT_TOO_LARGE", bad["result"]["content"][0]["text"])
+
+    def test_final_response_guard_for_non_attachment_tool_result(self):
+        # 即使非附件工具结果被模拟得过大，最终 stdout/write 前也有统一上限。
+        with mock.patch.dict(os.environ, {"EMAIL_MAX_MCP_RESPONSE_BYTES": "512"}):
+            out = protocol.handle_request(
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                 "params": {"name": "email_list_accounts", "arguments": {}}},
+                call_tool=lambda name, args, **kw: {"blob": "x" * 2000},
+                list_tools=server.list_tools,
+            )
+            self.assertTrue(out["result"].get("isError"))
+            self.assertIn("EMAIL_RESPONSE_TOO_LARGE", out["result"]["content"][0]["text"])
+            raw = json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self.assertLessEqual(len(raw) + 1, 512)
+
+
+class StdioFinalResponseBudgetTests(unittest.TestCase):
+    def test_real_stdio_server_writes_no_oversized_json_line(self):
+        import io
+        big_value = {"content_base64": "A" * 4000, "filename": "x"}
+        request = {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                   "params": {"name": "email_get_attachment", "arguments": {"account": "qq", "uid": 1, "index": 0}}}
+        incoming = io.BytesIO((json.dumps(request) + "\n").encode("utf-8"))
+        outgoing = io.BytesIO()
+        with mock.patch.dict(os.environ, {"EMAIL_MAX_MCP_RESPONSE_BYTES": "512"}):
+            srv = protocol.McpStdioServer(
+                call_tool=lambda name, args, **kw: big_value,
+                list_tools=server.list_tools,
+                max_inflight=1,
+            )
+            self.assertEqual(srv.serve(incoming, outgoing), 0)
+        lines = [line for line in outgoing.getvalue().splitlines() if line]
+        self.assertEqual(len(lines), 1)
+        self.assertLessEqual(len(lines[0]) + 1, 512)
+        reply = json.loads(lines[0].decode("utf-8"))
+        self.assertTrue(reply["result"].get("isError"))
+        self.assertIn("EMAIL_ATTACHMENT_TOO_LARGE", reply["result"]["content"][0]["text"])

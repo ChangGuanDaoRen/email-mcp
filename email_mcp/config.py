@@ -25,6 +25,10 @@ class Config:
     max_attachment_bytes: int
     max_attachment_return_bytes: int
     max_attachment_count: int
+    max_mcp_response_bytes: int
+    max_search_uids: int
+    max_search_bytes: int
+    max_header_bytes: int
     max_recipients: int
     max_subject_chars: int
     max_header_chars: int
@@ -76,6 +80,10 @@ def load_config() -> Config:
             "EMAIL_MAX_ATTACHMENT_RETURN_BYTES", 16 * 1024 * 1024, 64, 64 * 1024 * 1024
         ),
         max_attachment_count=_env_int("EMAIL_MAX_ATTACHMENT_COUNT", 50, 1, 1000),
+        max_mcp_response_bytes=_env_int("EMAIL_MAX_MCP_RESPONSE_BYTES", 24 * 1024 * 1024, 128, 128 * 1024 * 1024),
+        max_search_uids=_env_int("EMAIL_MAX_SEARCH_UIDS", 5000, 1, 100000),
+        max_search_bytes=_env_int("EMAIL_MAX_SEARCH_BYTES", 1024 * 1024, 64, 64 * 1024 * 1024),
+        max_header_bytes=_env_int("EMAIL_MAX_HEADER_BYTES", 256 * 1024, 128, 16 * 1024 * 1024),
         max_recipients=_env_int("EMAIL_MAX_RECIPIENTS", 50, 1, 200),
         max_subject_chars=500,
         max_header_chars=2000,

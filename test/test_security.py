@@ -152,11 +152,20 @@ class ProxyAndSecretTests(unittest.TestCase):
     def test_config_invalid_values_rejected_without_secret_output(self):
         from email_mcp import config
 
-        with mock.patch.dict(os.environ, {"EMAIL_MAX_MIME_DEPTH": "0", "EMAIL_TIMEOUT": "-1"}):
-            with self.assertRaises(server.EmailError) as ctx:
-                config.load_config()
-            self.assertEqual(ctx.exception.code, "EMAIL_CONFIG_INVALID")
-            self.assertNotIn(self.password, str(ctx.exception))
+        invalid_sets = [
+            {"EMAIL_MAX_MIME_DEPTH": "0", "EMAIL_TIMEOUT": "-1"},
+            {"EMAIL_MAX_MCP_RESPONSE_BYTES": "0"},
+            {"EMAIL_MAX_SEARCH_UIDS": "0"},
+            {"EMAIL_MAX_SEARCH_BYTES": "1"},
+            {"EMAIL_MAX_HEADER_BYTES": "1"},
+        ]
+        for env in invalid_sets:
+            with self.subTest(env=env):
+                with mock.patch.dict(os.environ, env):
+                    with self.assertRaises(server.EmailError) as ctx:
+                        config.load_config()
+                    self.assertEqual(ctx.exception.code, "EMAIL_CONFIG_INVALID")
+                    self.assertNotIn(self.password, str(ctx.exception))
 
     def test_child_stdio_stderr_and_stdout_no_proxy_or_vault_secret(self):
         env = {"EMAIL_MCP_ENABLE_WRITE": "1"}

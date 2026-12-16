@@ -92,10 +92,10 @@ def _list_common(args: dict, criteria: list[str], *, config, cancel_token, conne
         conn = _call_connector(connect_imap, account_id, acc, cancel_token)
         if cancel_token is not None:
             cancel_token.check()
-        uids = search_uids(conn, criteria, mailbox)
+        uids = search_uids(conn, criteria, mailbox, config=config)
         if cancel_token is not None:
             cancel_token.check()
-        items = list_headers(conn, uids, limit)
+        items = list_headers(conn, uids, limit, config=config)
         return {"account": account_id, "mailbox": mailbox, "total": len(uids), "messages": items}
     finally:
         if conn is not None:
@@ -174,10 +174,10 @@ def tool_get_attachment(args: dict, *, config=None, cancel_token=None, connect_i
             cancel_token.check()
         attachment = mime_parser.get_attachment(raw, config, index, max_bytes)
         result = {"account": account_id, "uid": uid, **attachment}
-        final_json = json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")
+        final_json = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(final_json) > config.max_attachment_return_bytes:
             raise EmailError(
-                f"EMAIL_ATTACHMENT_TOO_LARGE: 附件 JSON 返回体 {len(final_json)} 字节超过上限 {config.max_attachment_return_bytes}",
+                f"EMAIL_ATTACHMENT_TOO_LARGE: 附件结果 JSON {len(final_json)} 字节超过上限 {config.max_attachment_return_bytes}",
                 "EMAIL_ATTACHMENT_TOO_LARGE",
             )
         return result

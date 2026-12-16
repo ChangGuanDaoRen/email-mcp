@@ -27,13 +27,36 @@ DEFAULT_INSTRUCTIONS = (
 _WRITE_LOCK = threading.Lock()
 
 
+def _serialize_message(obj: dict) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def write_message(obj: dict, stream=None, lock=None) -> None:
     target = stream if stream is not None else sys.stdout.buffer
-    data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+    data = _serialize_message(obj) + b"\n"
     active_lock = lock or _WRITE_LOCK
     with active_lock:
         target.write(data)
         target.flush()
+
+
+def _validate_legacy_initialize_params(params) -> dict | None:
+    if not isinstance(params, dict):
+        return {"code": -32602, "message": "Invalid params：initialize 需要对象 params"}
+    if not isinstance(params.get("protocolVersion"), str) or params["protocolVersion"].strip() == "":
+        return {"code": -32602, "message": "Invalid params：initialize 需要非空字符串 protocolVersion"}
+    if "capabilities" not in params or not isinstance(params.get("capabilities"), dict):
+        return {"code": -32602, "message": "Invalid params：initialize 需要对象 capabilities"}
+    client_info = params.get("clientInfo")
+    if (
+        not isinstance(client_info, dict)
+        or not isinstance(client_info.get("name"), str)
+        or client_info["name"].strip() == ""
+        or not isinstance(client_info.get("version"), str)
+        or client_info["version"].strip() == ""
+    ):
+        return {"code": -32602, "message": "Invalid params：initialize 需要包含非空 name 与 version 的对象 clientInfo"}
+    return None
 
 
 def is_valid_request_id(value) -> bool:
@@ -118,10 +141,15 @@ def with_modern_result(
     }
 
 
-def _tool_success_result(value) -> dict:
-    text = json.dumps(value, ensure_ascii=False, indent=2)
+def _tool_success_result(value, tool_name: str | None = None) -> dict:
+    # 大附件只在 content[0].text 的 JSON 中返回一份 base64，不重复放入 structuredContent。
+    compact = tool_name == "email_get_attachment"
+    if compact:
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    else:
+        text = json.dumps(value, ensure_ascii=False, indent=2)
     result = {"content": [{"type": "text", "text": text}]}
-    if isinstance(value, dict):
+    if isinstance(value, dict) and not compact:
         result["structuredContent"] = value
     return result
 
@@ -129,7 +157,7 @@ def _tool_success_result(value) -> dict:
 def _tool_error_result(exc: EmailError) -> dict:
     payload = exc.to_payload()
     return {
-        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}],
         "isError": True,
     }
 
@@ -137,9 +165,29 @@ def _tool_error_result(exc: EmailError) -> dict:
 def _internal_error_result() -> dict:
     payload = {"ok": False, "error": "内部错误，未返回原始异常信息", "code": "EMAIL_INTERNAL_ERROR"}
     return {
-        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}],
         "isError": True,
     }
+
+
+def _bounded_tool_response(
+    msg_id,
+    tool_name: str,
+    result: dict,
+    era: str,
+    server_name: str,
+    server_version: str,
+    max_response_bytes: int,
+) -> dict:
+    """先序列化最终 JSON-RPC 响应检查 UTF-8 字节预算；超限转为明确工具错误。"""
+    wrapped = with_modern_result(result, era, server_name, server_version)
+    envelope = _serialize_message(_ok_response(msg_id, wrapped)) + b"\n"
+    if len(envelope) <= max_response_bytes:
+        return wrapped
+    code = "EMAIL_ATTACHMENT_TOO_LARGE" if tool_name == "email_get_attachment" else "EMAIL_RESPONSE_TOO_LARGE"
+    short = "附件最终响应超过大小上限" if tool_name == "email_get_attachment" else "工具最终响应超过大小上限"
+    err = EmailError(f"{code}: {short}（{max_response_bytes} 字节）", code)
+    return with_modern_result(_tool_error_result(err), era, server_name, server_version)
 
 
 def _parse_envelope(message):
@@ -222,6 +270,9 @@ def _sync_dispatch(
     instructions: str,
 ):
     if method == "initialize":
+        init_error = _validate_legacy_initialize_params(params)
+        if init_error:
+            return {"__rpcError": init_error}
         wanted = params.get("protocolVersion")
         version = wanted if isinstance(wanted, str) and wanted in LEGACY_PROTOCOL_VERSIONS else LEGACY_PROTOCOL_VERSIONS[0]
         return {
@@ -248,7 +299,9 @@ def _sync_dispatch(
             server_version,
         )
     if method == "ping":
-        return with_modern_result({}, era, server_name, server_version)
+        if era == "modern":
+            return {"__rpcError": {"code": -32601, "message": "Method not found: ping"}}
+        return {}
     if method == "tools/list":
         if era == "modern":
             return with_modern_result(
@@ -273,6 +326,7 @@ def handle_request(
     server_name: str = SERVER_NAME,
     server_version: str = SERVER_VERSION,
     instructions: str = DEFAULT_INSTRUCTIONS,
+    max_response_bytes: int | None = None,
 ):
     """同步兼容入口：返回完整 JSON-RPC 响应或 None（通知）。"""
     parsed = _parse_envelope(message)
@@ -302,16 +356,18 @@ def handle_request(
             name, arguments, err = _validate_tool_call_params(params)
             if err:
                 return _error_response(msg_id, err["code"], err["message"])
+            budget = max_response_bytes if max_response_bytes is not None else load_config().max_mcp_response_bytes
             try:
                 value = _invoke_call_tool(call_tool, name, arguments, None)
-                result = with_modern_result(_tool_success_result(value), era, server_name, server_version)
-                return _ok_response(msg_id, result)
+                raw_result = _tool_success_result(value, name)
             except EmailError as exc:
-                result = with_modern_result(_tool_error_result(exc), era, server_name, server_version)
-                return _ok_response(msg_id, result)
+                raw_result = _tool_error_result(exc)
             except Exception:  # noqa: BLE001
-                result = with_modern_result(_internal_error_result(), era, server_name, server_version)
-                return _ok_response(msg_id, result)
+                raw_result = _internal_error_result()
+            result = _bounded_tool_response(
+                msg_id, name, raw_result, era, server_name, server_version, budget
+            )
+            return _ok_response(msg_id, result)
         return _error_response(msg_id, -32601, f"Method not found: {method}")
     except Exception as exc:  # noqa: BLE001
         return _error_response(msg_id, -32603, f"Internal error: {sanitize_text(exc, 200)}")
@@ -326,6 +382,7 @@ class McpStdioServer:
         call_tool,
         list_tools,
         max_inflight: int | None = None,
+        max_response_bytes: int | None = None,
         server_name: str = SERVER_NAME,
         server_version: str = SERVER_VERSION,
         instructions: str = DEFAULT_INSTRUCTIONS,
@@ -333,7 +390,11 @@ class McpStdioServer:
     ):
         self.call_tool = call_tool
         self.list_tools = list_tools
-        self.max_inflight = max_inflight if max_inflight is not None else load_config().max_inflight
+        loaded = load_config() if (max_inflight is None or max_response_bytes is None) else None
+        self.max_inflight = max_inflight if max_inflight is not None else loaded.max_inflight
+        self.max_response_bytes = (
+            max_response_bytes if max_response_bytes is not None else loaded.max_mcp_response_bytes
+        )
         self.server_name = server_name
         self.server_version = server_version
         self.instructions = instructions
@@ -346,10 +407,20 @@ class McpStdioServer:
         self._stream = None
 
     def _write(self, obj: dict) -> None:
-        if self._stream is None:
-            write_message(obj, lock=self._write_lock)
-        else:
-            write_message(obj, stream=self._stream, lock=self._write_lock)
+        data = _serialize_message(obj) + b"\n"
+        if len(data) > self.max_response_bytes:
+            msg_id = obj.get("id") if isinstance(obj, dict) and is_valid_request_id(obj.get("id")) else None
+            fallback = _error_response(msg_id, -32603, "Response too large")
+            data = _serialize_message(fallback) + b"\n"
+            if len(data) > self.max_response_bytes:
+                data = _serialize_message(_error_response(None, -32603, "Response too large")) + b"\n"
+        if len(data) > self.max_response_bytes:
+            self._log("[error] 响应超过大小上限，未写入 stdout")
+            return
+        target = self._stream if self._stream is not None else sys.stdout.buffer
+        with self._write_lock:
+            target.write(data)
+            target.flush()
 
     def _log(self, message: str) -> None:
         try:
@@ -417,17 +488,19 @@ class McpStdioServer:
         try:
             try:
                 value = _invoke_call_tool(self.call_tool, name, arguments, record["token"])
-                result = _tool_success_result(value)
+                raw_result = _tool_success_result(value, name)
             except EmailError as exc:
                 if record["cancelled"]:
                     return
-                result = _tool_error_result(exc)
+                raw_result = _tool_error_result(exc)
             except Exception as exc:  # noqa: BLE001
                 if record["cancelled"]:
                     return
                 self._log(f"[error] {record.get('method')} 内部错误：{sanitize_text(exc, 300)}")
-                result = _internal_error_result()
-            result = with_modern_result(result, era, self.server_name, self.server_version)
+                raw_result = _internal_error_result()
+            result = _bounded_tool_response(
+                record["id"], name, raw_result, era, self.server_name, self.server_version, self.max_response_bytes
+            )
             with self._lock:
                 if record["cancelled"] or self._closed:
                     return
@@ -452,6 +525,16 @@ class McpStdioServer:
                 self._cancel(params)
             return
         _, msg_id, method, params, era = parsed
+        key = _key_of(msg_id)
+        with self._lock:
+            if self._closed:
+                return
+            duplicate = key in self._in_flight
+        if duplicate:
+            self._write(_error_response(
+                msg_id, -32600, f"Invalid Request：同一请求 ID 仍在处理中：{sanitize_text(msg_id, 80)}"
+            ))
+            return
         if method == "tools/call":
             self._submit_tool_call(msg_id, method, params, era)
             return

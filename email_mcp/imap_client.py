@@ -294,25 +294,58 @@ def parse_fetch_header(meta: bytes, literal: bytes | None) -> dict:
 _parse_fetch_header = parse_fetch_header
 
 
-def search_uids(conn, criteria_list: list[str], mailbox: str) -> list[str]:
+def search_uids(conn, criteria_list: list[str], mailbox: str, config=None) -> list[str]:
+    cfg = config or load_config()
     typ, _ = conn.select(quote_mailbox(mailbox), readonly=True)
     if typ != "OK":
         raise EmailError(f"EMAIL_MAILBOX_FAILED: 无法打开邮箱 {mailbox}", "EMAIL_MAILBOX_FAILED")
     typ, data = conn.uid("SEARCH", *criteria_list)
     if typ != "OK":
         raise EmailError("EMAIL_SEARCH_FAILED: IMAP SEARCH 失败", "EMAIL_SEARCH_FAILED")
-    raw = data[0] if data else b""
-    if not raw:
+    pieces = []
+    total_bytes = 0
+    for part in data or []:
+        if part is None:
+            continue
+        if isinstance(part, bytes):
+            piece = part
+        elif isinstance(part, str):
+            piece = part.encode("utf-8", "replace")
+        else:
+            piece = str(part).encode("utf-8", "replace")
+        total_bytes += len(piece)
+        if total_bytes > cfg.max_search_bytes:
+            raise EmailError(
+                f"EMAIL_SEARCH_TOO_LARGE: IMAP SEARCH 原始响应超过上限 {cfg.max_search_bytes} 字节",
+                "EMAIL_SEARCH_TOO_LARGE",
+            )
+        if piece:
+            pieces.append(piece)
+    raw = b" ".join(pieces)
+    if raw.strip() == b"":
         return []
-    if isinstance(raw, str):
-        raw = raw.encode("ascii", "ignore")
-    return [part.decode("ascii", "ignore") for part in raw.split() if part]
+    result: list[str] = []
+    for part in raw.split():
+        if len(result) + 1 > cfg.max_search_uids:
+            raise EmailError(
+                f"EMAIL_SEARCH_TOO_LARGE: IMAP SEARCH UID 数量超过上限 {cfg.max_search_uids}",
+                "EMAIL_SEARCH_TOO_LARGE",
+            )
+        try:
+            token = part.decode("ascii")
+        except UnicodeDecodeError:
+            raise EmailError("EMAIL_SEARCH_FAILED: IMAP SEARCH 返回非 ASCII UID", "EMAIL_SEARCH_FAILED") from None
+        if not token.isdigit() or int(token) <= 0:
+            raise EmailError("EMAIL_SEARCH_FAILED: IMAP SEARCH 返回非法 UID", "EMAIL_SEARCH_FAILED")
+        result.append(token)
+    return result
 
 
 _search_uids = search_uids
 
 
-def list_headers(conn, uids: list[str], limit: int) -> list[dict]:
+def list_headers(conn, uids: list[str], limit: int, config=None) -> list[dict]:
+    cfg = config or load_config()
     items = []
     for uid in reversed(uids[-limit:]):
         typ, data = conn.uid(
@@ -324,14 +357,43 @@ def list_headers(conn, uids: list[str], limit: int) -> list[dict]:
             continue
         meta = b""
         literal = None
+        total_bytes = 0
+        saw_component = False
         for part in data:
+            if part is None:
+                continue
             if isinstance(part, tuple) and len(part) >= 2:
-                meta = part[0] if isinstance(part[0], bytes) else str(part[0]).encode()
-                literal = part[1] if isinstance(part[1], bytes) else str(part[1]).encode()
+                meta_raw, literal_raw = part[0], part[1]
+                meta_bytes = meta_raw if isinstance(meta_raw, bytes) else str(meta_raw).encode("utf-8", "replace")
+                literal_bytes = literal_raw if isinstance(literal_raw, bytes) else str(literal_raw).encode("utf-8", "replace")
+                total_bytes += len(meta_bytes) + len(literal_bytes)
+                if total_bytes > cfg.max_header_bytes:
+                    raise EmailError(
+                        f"EMAIL_HEADER_TOO_LARGE: UID {uid} 邮件头响应超过上限 {cfg.max_header_bytes} 字节",
+                        "EMAIL_HEADER_TOO_LARGE",
+                    )
+                meta = meta_bytes
+                literal = literal_bytes
+                saw_component = True
                 break
             if isinstance(part, bytes):
-                meta += part
-        info = parse_fetch_header(meta, literal)
+                total_bytes += len(part)
+                if total_bytes > cfg.max_header_bytes:
+                    raise EmailError(
+                        f"EMAIL_HEADER_TOO_LARGE: UID {uid} 邮件头响应超过上限 {cfg.max_header_bytes} 字节",
+                        "EMAIL_HEADER_TOO_LARGE",
+                    )
+                if part:
+                    meta += part
+                    saw_component = True
+        if not saw_component:
+            continue
+        if literal is None and b"(" not in meta:
+            continue
+        try:
+            info = parse_fetch_header(meta, literal)
+        except Exception:  # noqa: BLE001
+            continue
         items.append({"uid": int(uid), **info})
     return items
 

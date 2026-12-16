@@ -225,6 +225,7 @@ def main() -> int:
         call_tool=call_tool,
         list_tools=list_tools,
         max_inflight=config.max_inflight,
+        max_response_bytes=config.max_mcp_response_bytes,
         server_name=SERVER_NAME,
         server_version=SERVER_VERSION,
         instructions=INSTRUCTIONS,

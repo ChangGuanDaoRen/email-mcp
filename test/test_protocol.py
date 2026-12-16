@@ -27,6 +27,17 @@ def modern_params(extra=None):
     return params
 
 
+def legacy_init_params(extra=None):
+    params = {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "test-client", "version": "1.0.0"},
+    }
+    if extra:
+        params.update(extra)
+    return params
+
+
 class ProtocolUnitTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
@@ -96,7 +107,7 @@ class ProtocolUnitTests(unittest.TestCase):
         srv = server
         init = self.req(
             {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-             "params": {"protocolVersion": "1900-01-01", "_meta": {"progressToken": "p"}}}
+             "params": {**legacy_init_params({"protocolVersion": "1900-01-01"}), "_meta": {"progressToken": "p"}}}
         )
         self.assertEqual(init["result"]["protocolVersion"], protocol.LEGACY_PROTOCOL_VERSIONS[0])
         self.assertEqual(init["result"]["serverInfo"]["version"], SERVER_VERSION)
@@ -139,10 +150,8 @@ class ProtocolUnitTests(unittest.TestCase):
         self.assertEqual(lr["_meta"]["io.modelcontextprotocol/serverInfo"], {"name": SERVER_NAME, "version": SERVER_VERSION})
 
         ping = self.req({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": modern_params()})
-        self.assertEqual(ping["result"]["resultType"], "complete")
-        self.assertNotIn("ttlMs", ping["result"])
-        self.assertNotIn("cacheScope", ping["result"])
-        self.assertIn("_meta", ping["result"])
+        self.assertEqual(ping["error"]["code"], -32601)
+        self.assertNotIn("result", ping)
 
         call = self.req(
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
@@ -177,6 +186,42 @@ class ProtocolUnitTests(unittest.TestCase):
         )
         self.assertEqual(out["error"]["code"], -32022)
         self.assertEqual(out["error"]["data"], {"supported": ["2026-07-28"], "requested": "1900-01-01"})
+
+    def test_legacy_initialize_validation(self):
+        bad_cases = [
+            (1, None),
+            (2, {}),
+            (3, {"protocolVersion": "", "capabilities": {}, "clientInfo": {"name": "a", "version": "1"}}),
+            (4, {"protocolVersion": "2025-06-18", "clientInfo": {"name": "a", "version": "1"}}),
+            (5, {"protocolVersion": "2025-06-18", "capabilities": [], "clientInfo": {"name": "a", "version": "1"}}),
+            (6, {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {}}),
+            (7, {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "", "version": "1"}}),
+            (8, {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "a", "version": ""}}),
+            (9, {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": []}),
+        ]
+        for msg_id, params in bad_cases:
+            msg = {"jsonrpc": "2.0", "id": msg_id, "method": "initialize"}
+            if params is not None:
+                msg["params"] = params
+            out = self.req(msg)
+            self.assertEqual(out["error"]["code"], -32602, params)
+        out = self.req({"jsonrpc": "2.0", "id": 20, "method": "initialize",
+                        "params": legacy_init_params({"protocolVersion": "1999-01-01", "extra": True})})
+        self.assertEqual(out["result"]["protocolVersion"], "2025-11-25")
+        self.assertNotIn("resultType", out["result"])
+
+    def test_legacy_ping_and_modern_ping(self):
+        out = self.req({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        self.assertEqual(out["result"], {})
+        out = self.req({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {"_meta": {"progressToken": "p"}}})
+        self.assertEqual(out["result"], {})
+        out = self.req({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": modern_params()})
+        self.assertEqual(out["error"]["code"], -32601)
+        self.assertNotIn("result", out)
+        out = self.req({"jsonrpc": "2.0", "id": 4, "method": "ping", "params": {"_meta": {"io.modelcontextprotocol/clientCapabilities": {}}}})
+        self.assertEqual(out["error"]["code"], -32602)
+        out = self.req({"jsonrpc": "2.0", "id": 5, "method": "ping", "params": {"_meta": {**MODERN_META, "io.modelcontextprotocol/protocolVersion": "1900-01-01"}}})
+        self.assertEqual(out["error"]["code"], -32022)
 
     def test_tool_errors_are_tool_results_not_protocol_errors(self):
         def fail(name, args, **kw):
@@ -250,7 +295,11 @@ class ProtocolProcessTests(unittest.TestCase):
             child.send_raw(raw)
             self.assertEqual(child.recv()["error"]["code"], -32600)
 
-        child.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "1900-01-01"}})
+        # 真实 McpStdioServer 路径同样校验旧版 initialize 必填结构
+        child.send({"jsonrpc": "2.0", "id": 90, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+        bad_init = child.recv()
+        self.assertEqual(bad_init["error"]["code"], -32602)
+        child.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": legacy_init_params({"protocolVersion": "1900-01-01"})})
         init = child.recv()
         self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
         self.assertIn("instructions", init["result"])
@@ -266,6 +315,21 @@ class ProtocolProcessTests(unittest.TestCase):
         discover = child.recv()["result"]
         self.assertEqual(discover["resultType"], "complete")
         self.assertEqual(discover["cacheScope"], "public")
+
+        child.send({"jsonrpc": "2.0", "id": 31, "method": "ping", "params": modern_params()})
+        modern_ping = child.recv()
+        self.assertEqual(modern_ping["error"]["code"], -32601)
+        self.assertNotIn("result", modern_ping)
+        child.send({"jsonrpc": "2.0", "id": 32, "method": "ping", "params": {"_meta": {"io.modelcontextprotocol/clientCapabilities": {}}}})
+        self.assertEqual(child.recv()["error"]["code"], -32602)
+        child.send({"jsonrpc": "2.0", "id": 33, "method": "ping", "params": {
+            "_meta": {**MODERN_META, "io.modelcontextprotocol/protocolVersion": "1900-01-01"}}})
+        self.assertEqual(child.recv()["error"]["code"], -32022)
+
+        child.send({"jsonrpc": "2.0", "id": 30, "method": "ping", "params": modern_params()})
+        modern_ping = child.recv()
+        self.assertEqual(modern_ping["error"]["code"], -32601)
+        self.assertNotIn("result", modern_ping)
 
         child.send({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": modern_params()})
         modern_list = child.recv()["result"]
@@ -403,6 +467,22 @@ class ProtocolConcurrencyProcessTests(unittest.TestCase):
         child.send({"jsonrpc": "2.0", "id": 10, "method": "tools/call",
                     "params": {"name": "email_list_mailboxes", "arguments": {"account": "qq"}}})
         self.assertEqual(child.recv_for_id(10)["error"]["code"], -32600)
+        # 所有带 ID 的同步方法也必须与在途 tools/call 共用 ID 冲突检查
+        conflicts = [
+            {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {"_meta": {"progressToken": "p"}}},
+            {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": legacy_init_params()},
+            {"jsonrpc": "2.0", "id": 10, "method": "server/discover", "params": modern_params()},
+            {"jsonrpc": "2.0", "id": 10, "method": "unknown/method"},
+        ]
+        for conflict in conflicts:
+            child.send(conflict)
+            resp = child.recv_for_id(10)
+            self.assertEqual(resp["error"]["code"], -32600, conflict["method"])
+            self.assertNotIn("result", resp)
+        # 同步 ping 不同 ID 在并发槽占满时仍可正常响应
+        child.send({"jsonrpc": "2.0", "id": 13, "method": "ping"})
+        self.assertEqual(child.recv_for_id(13)["result"], {})
         child.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 10}})
         self.assertTrue(self.proxy.closed.wait(timeout=10), "取消应关闭进行中的代理连接")
         # 取消的任务不得返回响应，且槽位在任务退出后释放
