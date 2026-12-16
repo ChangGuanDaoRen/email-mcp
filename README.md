@@ -42,6 +42,10 @@
 - `email_list_accounts` 只返回 `has_password` / `credential_missing` 等状态，不返回密码。代理只返回 `proxy_enabled`，以及无认证配置时的 `proxy_host`/`proxy_port`；**绝不返回原始代理 URL**。
 - vault 文件路径与内容不打印；统一错误脱敏覆盖密码、代理 URL 凭据与常见 `token=...`/`Authorization:` 形态。不要把 vault 放到仓库或日志目录。
 
+## 服务自述（initialize.instructions）
+
+`initialize.instructions`（以及现代协议的 `server/discover.instructions`）说明服务身份、8 个工具分类、默认只读与写开关、SMTP 结果不确定语义（`EMAIL_SEND_UNCERTAIN`）、不可信邮件内容边界与不支持的能力（OAuth/LLM 总结/客户端 UI/明文认证）。自述不复制本 README、不授权写操作；写权限仍由 vault/只读配置与 Host 策略强制。
+
 ## TLS / STARTTLS 安全规则
 
 IMAP 与 SMTP 采用同一策略，**不存在明文登录路径**：
