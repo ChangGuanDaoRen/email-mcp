@@ -419,5 +419,5 @@ def admin_ctx():
     original = security.create_tls_context
     with mock.patch.object(
         security, "create_tls_context", side_effect=lambda *a, **k: trusted_tls_context(original)
-    ), mock.patch("socket.getfqdn", return_value="localhost"):
+    ), mock.patch("socket.getfqdn", return_value="localhost.localdomain"):
         yield

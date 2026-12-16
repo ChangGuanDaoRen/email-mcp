@@ -6,6 +6,7 @@ import email
 import imaplib
 import re
 import socket
+import time
 
 from . import security
 from .config import load_config
@@ -43,17 +44,29 @@ def _connect_via_proxy(
         if cancel_token is not None:
             cancel_token.register_closer(lambda: security.close_socket_quietly(sock))
             cancel_token.check()
-        sock.settimeout(timeout)
+        deadline = time.monotonic() + timeout
+        # 短轮询超时让取消能在不同平台的阻塞 recv 中及时生效。
+        sock.settimeout(min(max(timeout, 0.05), 0.2))
         req = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode("ascii")
         sock.sendall(req)
         buf = b""
         while b"\r\n\r\n" not in buf:
-            chunk = sock.recv(4096)
+            if cancel_token is not None:
+                cancel_token.check()
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                if time.monotonic() >= deadline:
+                    raise EmailError(f"EMAIL_PROXY_ERROR: 代理 CONNECT {host}:{port} 响应超时", "EMAIL_PROXY_ERROR")
+                continue
             if not chunk:
                 raise EmailError(f"EMAIL_PROXY_ERROR: 代理在 CONNECT {host}:{port} 时断开", "EMAIL_PROXY_ERROR")
             buf += chunk
             if len(buf) > 16384:
                 raise EmailError("EMAIL_PROXY_ERROR: 代理响应头过长", "EMAIL_PROXY_ERROR")
+        sock.settimeout(timeout)
+        if cancel_token is not None:
+            cancel_token.check()
         status_line = buf.split(b"\r\n", 1)[0].decode("latin-1", "replace")
         if " 200 " not in status_line + " " or not status_line.startswith("HTTP/"):
             safe_line = sanitize_text(status_line, 200)
