@@ -190,23 +190,24 @@ class EmailMcpTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "EMAIL_ATTACHMENT_NOT_FOUND")
 
     def test_send_and_mark_read(self):
-        with mock.patch.object(server, "connect_smtp", return_value=self.smtp):
-            res = server.call_tool("email_send", {
-                "account": "qq", "to": "a@example.com, b@example.com", "cc": "c@example.com",
-                "subject": "周报", "body": "正文", "html": "<b>正文</b>",
-            })
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["to"], ["a@example.com", "b@example.com"])
-            msg, from_addr, to_addrs = self.smtp.sent[0]
-            self.assertEqual(from_addr, "user@example.com")
-            self.assertIn("a@example.com", to_addrs)
-            self.assertIn("c@example.com", to_addrs)
-            self.assertEqual(msg["Subject"], "周报")
-        with mock.patch.object(server, "connect_imap", return_value=self.imap):
-            out = server.call_tool("email_mark_read", {"account": "qq", "uid": 101, "read": True})
-            self.assertTrue(out["ok"])
-            store = [c for c in self.imap.search_calls if c[0] == "STORE"][0]
-            self.assertEqual(store[1], ("101", "+FLAGS", "(\\Seen)"))
+        with mock.patch.dict(os.environ, {"EMAIL_MCP_ENABLE_WRITE": "1"}):
+            with mock.patch.object(server, "connect_smtp", return_value=self.smtp):
+                res = server.call_tool("email_send", {
+                    "account": "qq", "to": "a@example.com, b@example.com", "cc": "c@example.com",
+                    "subject": "周报", "body": "正文", "html": "<b>正文</b>",
+                })
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["to"], ["a@example.com", "b@example.com"])
+                msg, from_addr, to_addrs = self.smtp.sent[0]
+                self.assertEqual(from_addr, "user@example.com")
+                self.assertIn("a@example.com", to_addrs)
+                self.assertIn("c@example.com", to_addrs)
+                self.assertEqual(msg["Subject"], "周报")
+            with mock.patch.object(server, "connect_imap", return_value=self.imap):
+                out = server.call_tool("email_mark_read", {"account": "qq", "uid": 101, "read": True})
+                self.assertTrue(out["ok"])
+                store = [c for c in self.imap.search_calls if c[0] == "STORE"][0]
+                self.assertEqual(store[1], ("101", "+FLAGS", "(\\Seen)"))
 
     def test_readonly_account_and_env_block_writes(self):
         self.vault["email"]["accounts"]["qq"]["readonly"] = True
@@ -235,6 +236,7 @@ class EmailMcpTest(unittest.TestCase):
     def test_jsonrpc_stdio_protocol(self):
         env = dict(os.environ)
         env["EMAIL_VAULT_PATH"] = self.vault_path
+        env["EMAIL_MCP_ENABLE_WRITE"] = "1"
         proc = subprocess.Popen(
             [sys.executable, os.path.join(os.path.dirname(HERE), "server.py")],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
@@ -280,6 +282,12 @@ class EmailMcpTest(unittest.TestCase):
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":
