@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import socket
 import ssl
 import threading
 from email.utils import getaddresses
@@ -121,7 +122,7 @@ class CancellationToken:
 
 def close_socket_quietly(sock) -> None:
     try:
-        sock.shutdown(1)
+        sock.shutdown(socket.SHUT_RDWR)
     except Exception:  # noqa: BLE001
         pass
     try:

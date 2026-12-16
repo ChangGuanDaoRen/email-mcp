@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import queue
@@ -409,12 +410,14 @@ class StdioProcess:
                 pass
 
 
+@contextlib.contextmanager
 def admin_ctx():
     from unittest import mock
 
     from email_mcp import security
 
     original = security.create_tls_context
-    return mock.patch.object(
+    with mock.patch.object(
         security, "create_tls_context", side_effect=lambda *a, **k: trusted_tls_context(original)
-    )
+    ), mock.patch("socket.getfqdn", return_value="localhost"):
+        yield

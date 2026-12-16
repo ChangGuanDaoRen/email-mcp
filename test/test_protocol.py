@@ -404,27 +404,36 @@ class ProtocolConcurrencyProcessTests(unittest.TestCase):
                     "params": {"name": "email_list_mailboxes", "arguments": {"account": "qq"}}})
         self.assertEqual(child.recv_for_id(10)["error"]["code"], -32600)
         child.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 10}})
-        self.assertTrue(self.proxy.closed.wait(timeout=5), "取消应关闭进行中的代理连接")
+        self.assertTrue(self.proxy.closed.wait(timeout=10), "取消应关闭进行中的代理连接")
         # 取消的任务不得返回响应，且槽位在任务退出后释放
         child.send({"jsonrpc": "2.0", "id": 99, "method": "ping"})
         self.assertEqual(child.recv_for_id(99)["result"], {})
-        child.send({"jsonrpc": "2.0", "id": 10, "method": "tools/call",
-                    "params": {"name": "email_list_accounts", "arguments": {}}})
-        # 如果槽位尚未释放可能 BUSY；轮询重发直到成功，但不得收到被取消任务的响应
-        deadline = __import__("time").time() + 3
+        # 等待任务真正退出释放槽位；期间同 ID 只能被拒绝，不得收到被取消任务的成功响应
+        # 槽位释放后同 ID 重新调用 email_list_accounts 成功。
+        deadline = __import__("time").time() + 5
         finally_out = None
+        next_id = 10
         while __import__("time").time() < deadline:
-            try:
-                msg = child.lines.get(timeout=0.1)
-            except Exception:
-                continue
-            obj = json.loads(msg.decode("utf-8"))
-            if obj.get("id") == 10:
-                finally_out = obj
+            child.send({"jsonrpc": "2.0", "id": next_id, "method": "tools/call",
+                        "params": {"name": "email_list_accounts", "arguments": {}}})
+            wait_until = __import__("time").time() + 0.3
+            while __import__("time").time() < wait_until:
+                try:
+                    msg = child.lines.get(timeout=0.05)
+                except Exception:
+                    continue
+                obj = json.loads(msg.decode("utf-8"))
+                if obj.get("id") != next_id:
+                    continue
+                if "result" in obj:
+                    finally_out = obj
+                    break
+                if obj.get("error", {}).get("code") in (-32600, -32000):
+                    break
+            if finally_out is not None:
                 break
-        if finally_out is not None:
-            self.assertIn("result", finally_out)
-            self.assertFalse(finally_out["result"].get("isError"))
+        self.assertIsNotNone(finally_out, "取消任务退出后槽位应释放")
+        self.assertFalse(finally_out["result"].get("isError"))
         child.send({"jsonrpc": "2.0", "id": 100, "method": "ping"})
         self.assertEqual(child.recv_for_id(100)["result"], {})
         self.assertEqual(child.proc.poll(), None)
@@ -440,7 +449,7 @@ class ProtocolConcurrencyProcessTests(unittest.TestCase):
             __import__("time").sleep(0.02)
         self.assertTrue(self.proxy.connections)
         child.proc.stdin.close()
-        child.proc.wait(timeout=5)
+        child.proc.wait(timeout=10)
         child._out_thread.join(timeout=2)
         child._err_thread.join(timeout=2)
         self.assertTrue(self.proxy.closed.wait(timeout=5))
