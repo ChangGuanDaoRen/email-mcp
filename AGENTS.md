@@ -9,7 +9,7 @@
 - Python **>= 3.11**，只用标准库，保持 `server.py` 为可直接启动入口。
 - 保留现有 8 个工具名与主要参数/返回兼容字段：`email_list_accounts`、`email_list_mailboxes`、`email_list_messages`、`email_search_messages`、`email_read_message`、`email_get_attachment`、`email_send`、`email_mark_read`。
 - 保留 vault 账号结构（`email.accounts`）、`EMAIL_VAULT_PATH`、账号 `readonly` 与 `EMAIL_MCP_READONLY=1`；写操作默认关闭，只有显式 `EMAIL_MCP_ENABLE_WRITE=1` 才注册和允许写工具；全局只读优先于写开关，账号只读优先于写开关。
-- 凭据只能从 vault 读取：密码、代理认证信息不得出现在工具输出、异常、日志、README、测试 fixture 或提交历史。统一经 `email_mcp.security` 脱敏；`account_public()` 不返回代理 URL 原文或密码。
+- 凭据只能从 vault 读取：密码、代理认证信息不得出现在工具输出、异常、日志、README、测试 fixture 或提交历史。统一经 `email_mcp.security` 脱敏（含应用专用密码形态与中文 `密码：`/`授权码=` 后接的 ASCII 值）；`account_public()` 不返回代理 URL 原文或密码，`note` 输出前同样脱敏。
 - 代理只接受无认证的 `http://` 主机端口；带用户名或密码的代理 URL 直接拒绝，错误消息不打印原始 URL。代理不是默认路径，也不支持 SOCKS。
 - 禁止明文 IMAP/SMTP 认证：只允许隐式 TLS 或 STARTTLS 成功升级后登录；`tls=false` 且 `starttls=false` 直接 `EMAIL_TLS_REQUIRED`。TLS 使用 `ssl.create_default_context()`，最低 TLS 1.2，`check_hostname=True`、`CERT_REQUIRED`，不得关闭。
 - 所有邮件读取先取 `RFC822.SIZE` 并在下载全文前应用 `EMAIL_MAX_MESSAGE_BYTES`；缺失可靠大小时拒绝。MIME 解析受 Part 数、嵌套深度、正文字符数、HTML 字符数、附件解码/返回大小、附件数量上限约束；超限返回明确错误或按 `max_chars`/预算截断，不得无界解码。

@@ -36,6 +36,13 @@ class ProxyAndSecretTests(unittest.TestCase):
                     "smtp": {"host": "smtp.example.com", "port": 465, "tls": True},
                     "proxy": "http://127.0.0.1:17890",
                 },
+                "notetrap": {
+                    "address": "user3@example.com",
+                    "password": "another-password-654321",
+                    "imap": {"host": "imap.example.com", "port": 993, "tls": True},
+                    "smtp": {"host": "smtp.example.com", "port": 465, "tls": True},
+                    "note": "应用专用密码：abcd efgh ijkl mnop；备用 qrstuvwxyzabcdef；仅作说明",
+                },
             },
         )
         self.env = mock.patch.dict(os.environ, {"EMAIL_VAULT_PATH": self.vault_path}, clear=False)
@@ -71,6 +78,27 @@ class ProxyAndSecretTests(unittest.TestCase):
         self.assertEqual(accounts["goodproxy"]["proxy_host"], "127.0.0.1")
         self.assertEqual(accounts["goodproxy"]["proxy_port"], 17890)
         self.assertNotIn("http://127.0.0.1:17890", text)
+        note = accounts["notetrap"]["note"]
+        self.assertIn("***", note)
+        self.assertIn("仅作说明", note)
+        for leaked in ("abcd efgh ijkl mnop", "abcdefghijklmnop", "qrstuvwxyzabcdef", "another-password-654321"):
+            self.assertNotIn(leaked, text)
+
+    def test_sanitize_text_redacts_app_passwords_and_labeled_secrets(self):
+        cases = {
+            "应用专用密码：abcd efgh ijkl mnop": ("abcd efgh ijkl mnop", "efgh ijkl"),
+            "备用 qrstuvwxyzabcdef": ("qrstuvwxyzabcdef",),
+            "密码：abc123": ("abc123",),
+            "授权码=abc123": ("abc123",),
+            "pwd: swordfish": ("swordfish",),
+        }
+        for raw, secrets in cases.items():
+            out = security.sanitize_text(raw)
+            for secret in secrets:
+                self.assertNotIn(secret, out)
+            self.assertIn("***", out)
+        self.assertEqual(security.sanitize_text("仅作说明：test account"), "仅作说明：test account")
+        self.assertEqual(security.sanitize_text("16 位授权码：网页版 设置"), "16 位授权码：网页版 设置")
 
     def test_email_error_and_details_are_sanitized(self):
         exc = server.EmailError(

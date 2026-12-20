@@ -39,8 +39,8 @@
 
 - 每次工具调用现读 vault，修改密码/授权码后无需重启 MCP 进程。
 - `readonly: true` 的账号拒绝写操作；`EMAIL_MCP_READONLY=1` 是全局硬只读，优先级高于写开关。
-- `email_list_accounts` 只返回 `has_password` / `credential_missing` 等状态，不返回密码。代理只返回 `proxy_enabled`，以及无认证配置时的 `proxy_host`/`proxy_port`；**绝不返回原始代理 URL**。
-- vault 文件路径与内容不打印；统一错误脱敏覆盖密码、代理 URL 凭据与常见 `token=...`/`Authorization:` 形态。不要把 vault 放到仓库或日志目录。
+- `email_list_accounts` 只返回 `has_password` / `credential_missing` 等状态，不返回密码。代理只返回 `proxy_enabled`，以及无认证配置时的 `proxy_host`/`proxy_port`；**绝不返回原始代理 URL**。`note` 仅为说明字段，输出前同样经统一脱敏（应用专用密码形态及 `密码：`/`授权码=` 后接的 ASCII 值），不要把凭据写入 `note`。
+- vault 文件路径与内容不打印；统一脱敏覆盖密码、代理 URL 凭据、应用专用密码形态与常见 `token=...`/`Authorization:`/`密码：...` 形态。不要把 vault 放到仓库或日志目录。
 
 ## 服务自述（initialize.instructions）
 

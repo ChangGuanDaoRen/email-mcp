@@ -14,7 +14,9 @@ _EMAIL_RE = re.compile(
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
 )
 _URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
-_KV_SECRET_RE = re.compile(r"(?i)\b(password|passwd|token|secret|authorization|proxy-authorization)\s*[:=]\s*\S+")
+_KV_SECRET_RE = re.compile(r"(?i)\b(password|passwd|pwd|token|secret|authorization|proxy-authorization)\s*[:=]\s*\S+")
+_CN_KV_SECRET_RE = re.compile(r"(密码|授权码|口令)\s*[:=：]\s*[!-~]+")
+_APP_PASSWORD_RE = re.compile(r"(?<![A-Za-z0-9])[a-z]{4}(?:[ -]?[a-z]{4}){3}(?![A-Za-z0-9])")
 
 _secrets_lock = threading.Lock()
 _known_secrets: set[str] = set()
@@ -42,8 +44,10 @@ def sanitize_text(value: object, max_length: int = 1200) -> str:
     for secret in _secret_list():
         if secret and secret in text:
             text = text.replace(secret, "***")
+    text = _APP_PASSWORD_RE.sub("***", text)
     text = _URL_CRED_RE.sub(r"\1***@", text)
     text = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=***", text)
+    text = _CN_KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=***", text)
     if len(text) > max_length:
         text = text[:max_length] + "…"
     return text
